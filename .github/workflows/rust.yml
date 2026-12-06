@@ -1,0 +1,40 @@
+name: Rust
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+
+  build:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v7
+
+    - name: Set up Rust
+      run: rustup update stable && rustup default stable && rustup component add clippy rustfmt
+
+    - name: Format
+      run: cargo fmt --check
+
+    - name: Clippy
+      run: cargo clippy --all-targets -- -D warnings
+
+    - name: Test
+      run: cargo test
+
+    - name: Test release
+      run: cargo test --release
+
+    - name: Docs
+      run: cargo doc --no-deps
+      env:
+        RUSTDOCFLAGS: -D warnings

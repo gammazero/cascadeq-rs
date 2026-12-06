@@ -1,0 +1,28 @@
+[package]
+name = "cascadeq"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Persistent, disk-backed FIFO queue that runs in memory and overflows to disk"
+license = "MIT"
+readme = "README.md"
+keywords = ["queue", "fifo", "persistent", "disk", "overflow"]
+categories = ["data-structures", "concurrency", "filesystem"]
+
+[dependencies]
+crossbeam-channel = "0.5"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[[bench]]
+name = "queue"
+harness = false
+
+# The tests compress many megabytes, which is very slow with an unoptimized
+# zlib-rs. This applies only when building this crate itself.
+[profile.dev.package.zlib-rs]
+opt-level = 3
