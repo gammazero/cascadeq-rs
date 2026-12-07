@@ -51,7 +51,7 @@
 //! // Batch I/O: one round-trip to enqueue or dequeue many items.
 //! q.put_batch(["alpha", "beta", "gamma"])?;
 //! let mut items = Vec::new();
-//! assert_eq!(q.drain(&mut items, 64), 3);
+//! assert_eq!(q.drain(&mut items, 64)?, 3);
 //! assert_eq!(items, [b"alpha".to_vec(), b"beta".to_vec(), b"gamma".to_vec()]);
 //!
 //! q.close()?;

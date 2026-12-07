@@ -59,7 +59,7 @@ q.put_batch(["a", "b", "c"])?;
 // Drain up to 64 items at once. Items are appended to the vector, and
 // draining into the same vector again reuses its capacity.
 let mut items = Vec::new();
-let n = q.drain(&mut items, 64);
+let n = q.drain(&mut items, 64)?;
 for item in &items[..n] {
     println!("{}", String::from_utf8_lossy(item));
 }
@@ -80,6 +80,8 @@ Options are set with `Queue::builder(dir)`, then `.build()`:
 | `gzip(true)` | disabled | Compress queue files with gzip |
 | `snapshot_interval(d)` | disabled | Write in-memory state to disk after this much idle time |
 | `logger(dispatch)` | default `tracing` dispatcher | Log to this [`tracing`](https://docs.rs/tracing) dispatcher |
+
+`build` returns `Error::InvalidConfig` if `max_memory`, `max_mem_items`, `max_item_size`, or `snapshot_interval` is zero, or if the options are otherwise inconsistent.
 
 ```rust
 use std::time::Duration;
@@ -154,22 +156,25 @@ When `snapshot_interval` is set, a ticker fires at half the configured interval.
 - Options are set with a `Builder` instead of functional options, and logging uses `tracing` instead of `slog`.
 - Items are `Vec<u8>`. Rust has no nil slice, so every item, including an empty one, is enqueued.
 - `drain` appends to a `Vec` and takes the maximum number of items to remove, instead of filling a slice.
+- `drain` and `stats` return `Error::Closed` on a closed queue, instead of returning nothing.
+- The directory path is used as given. It is not cleaned, and a leading `~` is not expanded to the home directory.
+- Zero for a size, count, or interval option is an error, instead of being ignored.
 - Dropping a queue closes it. After closing, the `out`, `empty`, and `done` channels are disconnected, so a `select!` on them returns instead of blocking.
 - Internal invariant checks use `debug_assert!`, so they run in debug builds, instead of needing a build tag.
 
 ## Benchmarks
 
-`cargo bench` runs benchmarks matching the Go ones. On an Apple M1 Max, compared with the Go version on the same machine (medians of several runs):
+`cargo bench` runs benchmarks matching the Go ones. On an Apple M1 Max, compared with the Go version on the same machine (medians of five runs, alternating between the two):
 
 | Benchmark | Go | Rust |
 |-----------|----|------|
-| `put`, 64-byte items, overflowing to disk | 632ns | 341ns |
-| `put`, 16 KiB items, gzip | 32µs | 20µs |
-| `put` with a concurrent consumer, 256-byte items | 740ns | 950ns |
-| `put_batch` of 100 1 KiB items | 57µs | 57µs |
-| `put_batch` of 100 1 KiB items, gzip | 174µs | 87µs |
-| `drain` of 256 items, from disk | 555µs | 515µs |
-| `drain` of 1 item | 2.6µs | 3.5µs |
-| Fill with 2048 items, then empty | 4.1ms | 8.1ms |
+| `put`, 64-byte items, overflowing to disk | 634ns | 342ns |
+| `put`, 16 KiB items, gzip | 35µs | 20µs |
+| `put` with a concurrent consumer, 256-byte items | 747ns | 901ns |
+| `put_batch` of 100 1 KiB items | 166µs | 55µs |
+| `put_batch` of 100 1 KiB items, gzip | 191µs | 91µs |
+| `drain` of 256 items, from disk | 576µs | 536µs |
+| `drain` of 1 item | 2.8µs | 3.6µs |
+| Fill with 2048 items, then empty | 4.1ms | 8.0ms |
 
 Writes, batches, and compression are faster than Go: gzip uses the zlib-rs backend of flate2. Receiving items one at a time from `out` is slower: each receive hands an item from the event loop thread to the consumer thread, and waking an OS thread costs microseconds, while Go's goroutine handoffs cost much less. A `put` followed right away by a receive on the same thread takes about 5µs.

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Select, SelectedOperation, Sender, bounded, tick, unbounded};
 use tracing::{Dispatch, debug, error, info};
 
-use crate::error::{Error, Result};
+use crate::error::{Error, Report, Result};
 use crate::file::{self, FileWriter, ReadError};
 
 /// Default maximum number of bytes held in memory.
@@ -42,8 +42,6 @@ pub struct Stats {
     pub tail_q_len: usize,
     /// Names of the overflow files, in the order they will be read.
     pub files: Vec<String>,
-    /// True if the queue is closed. All other fields are then zero.
-    pub closed: bool,
 }
 
 /// Configures and creates a [`Queue`].
@@ -60,6 +58,7 @@ pub struct Stats {
 /// # Ok::<(), cascadeq::Error>(())
 /// ```
 #[derive(Debug, Clone)]
+#[must_use = "a Builder does nothing until build is called"]
 pub struct Builder {
     dir: PathBuf,
     max_mem_bytes: usize,
@@ -101,71 +100,89 @@ impl Builder {
     }
 
     /// Sets the maximum amount of memory used by all items in the queue
-    /// before items are written to disk. Zero is ignored.
+    /// before items are written to disk. It must not be zero.
     pub fn max_memory(mut self, max_bytes: usize) -> Self {
-        if max_bytes > 0 {
-            self.max_mem_bytes = max_bytes;
-        }
+        self.max_mem_bytes = max_bytes;
         self
     }
 
     /// Sets the maximum number of items that the queue keeps in memory before
-    /// items are written to disk. The value is rounded up to the next power
-    /// of two, so the effective limit may be larger than requested. The
-    /// effective limit is never less than 32. Zero is ignored.
+    /// items are written to disk. It must not be zero. The value is rounded
+    /// up to the next power of two, so the effective limit may be larger than
+    /// requested. The effective limit is never less than 32.
     pub fn max_mem_items(mut self, max_items: usize) -> Self {
-        if max_items > 0 {
-            self.max_mem_items = max_items.next_power_of_two().max(32);
-        }
+        self.max_mem_items = max_items;
         self
     }
 
-    /// Sets the maximum allowed size of a single item. The value is limited
-    /// to between 1 and `i32::MAX`.
+    /// Sets the maximum allowed size of a single item. It must be between 1
+    /// and `i32::MAX`.
     pub fn max_item_size(mut self, max_size: usize) -> Self {
-        self.max_item_size = max_size.clamp(1, MAX_ITEM_SIZE_LIMIT);
+        self.max_item_size = max_size;
         self
     }
 
-    /// Sets the minimum allowed size of a single item. The value is limited
-    /// to `i32::MAX`.
+    /// Sets the minimum allowed size of a single item. It must not be more
+    /// than the maximum item size.
     pub fn min_item_size(mut self, min_size: usize) -> Self {
-        self.min_item_size = min_size.min(MAX_ITEM_SIZE_LIMIT);
+        self.min_item_size = min_size;
         self
     }
 
     /// Enables snapshots and sets the amount of time that the queue must be
     /// idle before saving a snapshot of the items stored in memory. The
     /// queue must be idle for at least half of the specified time and at
-    /// most the entire specified time. Idle snapshots are disabled by
-    /// default, and a zero duration leaves them disabled.
+    /// most the entire specified time. It must not be zero. Idle snapshots
+    /// are disabled by default.
     pub fn snapshot_interval(mut self, d: Duration) -> Self {
-        if !d.is_zero() {
-            self.snap_interval = Some((d / 2).max(Duration::from_millis(1)));
-        }
+        self.snap_interval = Some(d);
         self
     }
 
-    /// Creates the queue. Queue files already in the directory are picked up,
-    /// so that the queue resumes where it left off.
-    pub fn build(self) -> Result<Queue> {
-        if self.dir.as_os_str().is_empty() {
-            return Err(Error::DirNotSpecified);
+    /// Checks that the options are consistent.
+    fn validate(&self) -> Result<()> {
+        let invalid = |msg: &str| Err(Error::InvalidConfig(msg.to_owned()));
+        if self.max_mem_bytes == 0 {
+            return invalid("max memory size must not be zero");
         }
-        let dir = file::expand_home(&file::clean_path(&self.dir))?;
-        file::dir_writable(&dir)?;
-
+        if self.max_mem_items == 0 {
+            return invalid("max in-memory items must not be zero");
+        }
+        if self.max_item_size == 0 || self.max_item_size > MAX_ITEM_SIZE_LIMIT {
+            return Err(Error::InvalidConfig(format!(
+                "max item size must be between 1 and {MAX_ITEM_SIZE_LIMIT}"
+            )));
+        }
         if self.max_item_size < self.min_item_size {
-            return Err(Error::InvalidConfig(
-                "minimum item size must be less than maximum".into(),
-            ));
+            return invalid("minimum item size must be less than maximum");
         }
-        if self.min_item_size > 0 && self.max_mem_bytes < self.min_item_size * 2 {
+        if self.min_item_size > 0 && self.max_mem_bytes / 2 < self.min_item_size {
             return Err(Error::InvalidConfig(format!(
                 "max memory size ({} bytes) is too small for minimum item size ({} bytes)",
                 self.max_mem_bytes, self.min_item_size
             )));
         }
+        if self.snap_interval.is_some_and(|d| d.is_zero()) {
+            return invalid("snapshot interval must not be zero");
+        }
+        Ok(())
+    }
+
+    /// Creates the queue. Queue files already in the directory are picked up,
+    /// so that the queue resumes where it left off.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the options are invalid, if the directory cannot
+    /// be created or written to, or if it holds a directory with the name of
+    /// a queue file.
+    pub fn build(self) -> Result<Queue> {
+        if self.dir.as_os_str().is_empty() {
+            return Err(Error::DirNotSpecified);
+        }
+        self.validate()?;
+        let dir = self.dir;
+        file::dir_writable(&dir)?;
 
         let name = dir.file_name().map_or_else(
             || dir.to_string_lossy().into_owned(),
@@ -173,7 +190,6 @@ impl Builder {
         );
         let dispatch = self
             .dispatch
-            .clone()
             .unwrap_or_else(|| tracing::dispatcher::get_default(Dispatch::clone));
 
         let files = tracing::dispatcher::with_default(&dispatch, || {
@@ -194,7 +210,17 @@ impl Builder {
         let (empty_tx, empty_rx) = bounded(0);
         let (done_tx, done_rx) = bounded::<()>(0);
 
-        let max_items = self.max_mem_items >> 1;
+        // Halve the snapshot interval, so that the queue is idle for at
+        // least half of it and at most all of it before a snapshot.
+        let snap_interval = self
+            .snap_interval
+            .map(|d| (d / 2).max(Duration::from_millis(1)));
+        let max_mem_items = self
+            .max_mem_items
+            .checked_next_power_of_two()
+            .unwrap_or(1 << (usize::BITS - 1))
+            .max(32);
+        let max_items = max_mem_items >> 1;
         let event_loop = EventLoop {
             dir: dir.clone(),
             gzip: self.gzip,
@@ -202,16 +228,13 @@ impl Builder {
             max_item_size: self.max_item_size,
             max_bytes: self.max_mem_bytes >> 1,
             max_items,
-            snapshots: self.snap_interval.is_some(),
+            snapshots: snap_interval.is_some(),
             files,
             head: VecDeque::with_capacity(max_items),
             head_bytes: 0,
             tail: VecDeque::with_capacity(max_items),
             tail_bytes: 0,
-            write_q: Some(VecDeque::with_capacity(max_items)),
-            write_q_bytes: 0,
-            write_num: 0,
-            writing: false,
+            write: WriteState::Idle(VecDeque::with_capacity(max_items)),
             write_err: None,
             writer: FileWriter::new(),
             snap_count: 0,
@@ -221,7 +244,7 @@ impl Builder {
             req_rx,
             out_tx,
             empty_tx,
-            snap_interval: self.snap_interval,
+            snap_interval,
         };
 
         let thread_name = format!("cascadeq-{name}");
@@ -231,7 +254,7 @@ impl Builder {
             .spawn(move || {
                 let result = tracing::dispatcher::with_default(&dispatch, || {
                     let _span = tracing::error_span!("cascadeq", name = %span_name).entered();
-                    event_loop.run(channels)
+                    event_loop.run(&channels)
                 });
                 // Disconnecting done tells every waiter that the queue is
                 // closed. The result is returned from Queue::close.
@@ -249,10 +272,7 @@ impl Builder {
             out_rx,
             empty_rx,
             done_rx,
-            close_state: Mutex::new(CloseState {
-                handle: Some(handle),
-                result: None,
-            }),
+            close_state: Mutex::new(CloseState::Running(handle)),
         })
     }
 }
@@ -287,9 +307,10 @@ pub struct Queue {
     close_state: Mutex<CloseState>,
 }
 
-struct CloseState {
-    handle: Option<JoinHandle<Result<()>>>,
-    result: Option<Result<()>>,
+/// Whether the event loop is running, or the result of closing the queue.
+enum CloseState {
+    Running(JoinHandle<Result<()>>),
+    Closed(Result<()>),
 }
 
 impl Queue {
@@ -297,7 +318,12 @@ impl Queue {
     /// The directory is created if it does not exist, but its parent must
     /// exist. A queue that stores different items must use a different
     /// directory. Use [`Queue::builder`] to set options.
-    pub fn new(dir: impl Into<PathBuf>) -> Result<Queue> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the directory cannot be created or written to, or
+    /// if it holds a directory with the name of a queue file.
+    pub fn new(dir: impl Into<PathBuf>) -> Result<Self> {
         Builder::new(dir).build()
     }
 
@@ -308,12 +334,14 @@ impl Queue {
     }
 
     /// Returns the directory where queue files are stored.
+    #[must_use]
     pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// Returns the last element of the directory path, which serves as the
     /// queue's name.
+    #[must_use]
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -324,6 +352,7 @@ impl Queue {
     /// Use it with [`empty`](Queue::empty) in a
     /// [`select!`](crossbeam_channel::select) to read until there are no
     /// more items.
+    #[must_use]
     pub fn out(&self) -> &Receiver<Vec<u8>> {
         &self.out_rx
     }
@@ -332,12 +361,14 @@ impl Queue {
     /// empty. This is useful for exiting a select when there are currently
     /// no more queued items to read. The channel is disconnected when the
     /// queue is closed.
+    #[must_use]
     pub fn empty(&self) -> &Receiver<()> {
         &self.empty_rx
     }
 
     /// Returns a channel that is disconnected when the queue is closed. No
     /// message is ever sent on it.
+    #[must_use]
     pub fn done(&self) -> &Receiver<()> {
         &self.done_rx
     }
@@ -347,117 +378,100 @@ impl Queue {
     /// When memory is full, `put` starts an asynchronous write of the tail
     /// queue to disk, and only waits if a previous write is still in
     /// progress. If an asynchronous write fails, its items are kept in
-    /// memory and the next write is retried synchronously. If that also
-    /// fails, `put` returns the error and the item is not enqueued.
+    /// memory and the next write is retried synchronously.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidItemSize`] if the item is too small or too
+    /// large, [`Error::Closed`] if the queue is closed, and
+    /// [`Error::WriteFailed`] if the retried overflow write also fails. The
+    /// item is not enqueued if an error is returned.
     pub fn put(&self, item: impl Into<Vec<u8>>) -> Result<()> {
         let item = item.into();
-        let requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(req_tx) = requests.as_ref() else {
-            return Err(Error::Closed);
-        };
-        let size = item.len();
-        if size < self.min_item_size || size > self.max_item_size {
-            return Err(Error::InvalidItemSize {
-                size,
-                min: self.min_item_size,
-                max: self.max_item_size,
-            });
-        }
-        match call(req_tx, |r| Request::Put(item, r)) {
-            Some(Response::Done(res)) => res,
-            _ => Err(Error::Closed),
-        }
+        check_item_size(item.len(), self.min_item_size, self.max_item_size)?;
+        self.request(|r| Request::Put(item, r))?.into_done()
     }
 
-    /// Enqueues all items in a single visit to the event loop. Returns the
-    /// first error encountered, whether from size validation or from writing
-    /// overflow to disk. Items before the failing one are already enqueued,
-    /// and the failing item and those after it are not. As with
-    /// [`put`](Queue::put), an overflow write error is returned only when a
-    /// failed asynchronous write is retried and fails again.
+    /// Enqueues all items in a single visit to the event loop.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first error encountered, whether from size validation or
+    /// from writing overflow to disk, or [`Error::Closed`] if the queue is
+    /// closed. Items before the failing one are already enqueued, and the
+    /// failing item and those after it are not. As with [`put`](Queue::put),
+    /// an overflow write error is returned only when a failed asynchronous
+    /// write is retried and fails again.
     pub fn put_batch<I>(&self, items: I) -> Result<()>
     where
         I: IntoIterator,
         I::Item: Into<Vec<u8>>,
     {
         let mut items: Vec<Vec<u8>> = items.into_iter().map(Into::into).collect();
-        match items.len() {
-            0 => return Ok(()),
-            1 => return self.put(items.pop().expect("one item")),
-            _ => {}
+        if items.len() <= 1 {
+            return items.pop().map_or(Ok(()), |item| self.put(item));
         }
-        let requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(req_tx) = requests.as_ref() else {
-            return Err(Error::Closed);
-        };
-        match call(req_tx, |r| Request::PutBatch(items, r)) {
-            Some(Response::Done(res)) => res,
-            _ => Err(Error::Closed),
-        }
+        self.request(|r| Request::PutBatch(items, r))?.into_done()
     }
 
     /// Removes up to max items from the queue in a single visit to the event
     /// loop, and appends them to dst. Returns the number of items appended,
-    /// which is 0 if the queue is empty or closed, or if max is 0. The
-    /// capacity of dst is reused, so that draining repeatedly into the same
-    /// vector does not allocate.
-    pub fn drain(&self, dst: &mut Vec<Vec<u8>>, max: usize) -> usize {
+    /// which is 0 if the queue is empty or if max is 0. The capacity of dst
+    /// is reused, so that draining repeatedly into the same vector does not
+    /// allocate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the queue is closed.
+    pub fn drain(&self, dst: &mut Vec<Vec<u8>>, max: usize) -> Result<usize> {
         if max == 0 {
-            return 0;
+            return Ok(0);
         }
-        let requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(req_tx) = requests.as_ref() else {
-            return 0;
-        };
         let start = dst.len();
         // If the event loop exits without responding, the items in dst are
         // lost along with the request.
-        if let Some(Response::Drained(v)) = call(req_tx, |r| Request::Drain(mem::take(dst), max, r))
-        {
-            *dst = v;
-        }
-        dst.len().saturating_sub(start)
+        *dst = self
+            .request(|r| Request::Drain(mem::take(dst), max, r))?
+            .into_drained();
+        Ok(dst.len().saturating_sub(start))
     }
 
     /// Removes all items from the queue, and every queue file from its
     /// directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the queue is closed, or an error if a
+    /// queue file cannot be removed.
     pub fn clear(&self) -> Result<()> {
-        let requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(req_tx) = requests.as_ref() else {
-            return Err(Error::Closed);
-        };
-        match call(req_tx, Request::Clear) {
-            Some(Response::Done(res)) => res,
-            _ => Err(Error::Closed),
-        }
+        self.request(Request::Clear)?.into_done()
     }
 
     /// Returns information about the queue's internal state. It waits for
     /// any in-progress overflow write to finish, so that `files` lists only
     /// files that exist on disk.
-    pub fn stats(&self) -> Stats {
-        let closed = Stats {
-            closed: true,
-            ..Stats::default()
-        };
-        let requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
-        let Some(req_tx) = requests.as_ref() else {
-            return closed;
-        };
-        match call(req_tx, Request::Stats) {
-            Some(Response::Stats(stats)) => stats,
-            _ => closed,
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Closed`] if the queue is closed.
+    pub fn stats(&self) -> Result<Stats> {
+        Ok(self.request(Request::Stats)?.into_stats())
     }
 
     /// Closes the queue, writing the items in memory to disk so that a queue
     /// created in the same directory reads them. After the queue is closed,
-    /// writes return [`Error::Closed`], and the [`out`](Queue::out),
+    /// other methods return [`Error::Closed`], and the [`out`](Queue::out),
     /// [`empty`](Queue::empty), and [`done`](Queue::done) channels are
     /// disconnected.
     ///
     /// `close` is idempotent and returns the same result each time it is
     /// called.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the items in memory cannot be written to disk, if
+    /// an unused queue file cannot be removed, or [`Error::Panicked`] if the
+    /// event loop panicked.
     pub fn close(&self) -> Result<()> {
         self.requests
             .write()
@@ -468,11 +482,31 @@ impl Queue {
             .close_state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(handle) = state.handle.take() {
-            state.result = Some(handle.join().unwrap_or(Err(Error::Panicked)));
-        }
-        state.result.clone().unwrap_or(Ok(()))
+        let result = match mem::replace(&mut *state, CloseState::Closed(Ok(()))) {
+            CloseState::Running(handle) => handle.join().unwrap_or(Err(Error::Panicked)),
+            CloseState::Closed(result) => result,
+        };
+        *state = CloseState::Closed(result.clone());
+        result
     }
+
+    /// Sends the request that `make_req` makes to the event loop, and waits
+    /// for its response.
+    fn request(&self, make_req: impl FnOnce(Responder) -> Request) -> Result<Response> {
+        // Hold the read lock while waiting, so that close waits for the
+        // request to finish.
+        let requests = self.requests.read().unwrap_or_else(PoisonError::into_inner);
+        let req_tx = requests.as_ref().ok_or(Error::Closed)?;
+        call(req_tx, make_req).ok_or(Error::Closed)
+    }
+}
+
+/// Checks that an item's size is within min..=max.
+fn check_item_size(size: usize, min: usize, max: usize) -> Result<()> {
+    if size < min || size > max {
+        return Err(Error::InvalidItemSize { size, min, max });
+    }
+    Ok(())
 }
 
 impl Drop for Queue {
@@ -508,6 +542,29 @@ enum Response {
     Stats(Stats),
 }
 
+impl Response {
+    fn into_done(self) -> Result<()> {
+        match self {
+            Response::Done(res) => res,
+            _ => unreachable!("expected a Done response"),
+        }
+    }
+
+    fn into_drained(self) -> Vec<Vec<u8>> {
+        match self {
+            Response::Drained(items) => items,
+            _ => unreachable!("expected a Drained response"),
+        }
+    }
+
+    fn into_stats(self) -> Stats {
+        match self {
+            Response::Stats(stats) => stats,
+            _ => unreachable!("expected a Stats response"),
+        }
+    }
+}
+
 /// A response, sent with the sender of the reply channel it is sent on, so
 /// that the caller can reuse the channel for its next request.
 struct Reply {
@@ -536,7 +593,7 @@ thread_local! {
         const { Cell::new(None) };
 }
 
-/// Sends the request that make_req makes to the event loop, and waits for
+/// Sends the request that `make_req` makes to the event loop, and waits for
 /// its response. Returns `None` if the event loop exits without responding.
 fn call(req_tx: &Sender<Request>, make_req: impl FnOnce(Responder) -> Request) -> Option<Response> {
     let (tx, rx) = REPLY_CHANNEL
@@ -564,9 +621,29 @@ struct WriteJob {
     items: VecDeque<Vec<u8>>,
 }
 
-/// The result of a [`WriteJob`]. The items are returned so that the event
-/// loop gets back the queue that holds them.
-type WriteResult = (VecDeque<Vec<u8>>, Result<()>);
+/// The result of a [`WriteJob`].
+struct WriteResult {
+    /// The items written, returned so that the event loop gets back the
+    /// queue that holds them.
+    items: VecDeque<Vec<u8>>,
+    result: Result<()>,
+}
+
+/// The state of the overflow file writes, which the writer thread does one
+/// at a time.
+enum WriteState {
+    /// No write is in progress. It holds the empty queue that the tail queue
+    /// is swapped with when the next write starts.
+    Idle(VecDeque<Vec<u8>>),
+    /// A write is in progress, and the writer thread owns the queue being
+    /// written.
+    Writing {
+        /// Number of the file being written.
+        file_num: i64,
+        /// Bytes of the items being written.
+        bytes: usize,
+    },
+}
 
 /// Reads the queue directory and returns the numbers of the queue files in
 /// it, in order. Temp files left by interrupted writes are removed.
@@ -598,7 +675,7 @@ fn read_queue_dir(dir: &Path) -> Result<VecDeque<i64>> {
             continue;
         };
         if is_dir {
-            return Err(Error::IsDirectory(name.to_owned()));
+            return Err(Error::IsDirectory(ent.path()));
         }
         files.push(file_num);
     }
@@ -628,14 +705,8 @@ struct EventLoop {
     tail: VecDeque<Vec<u8>>,
     tail_bytes: usize,
 
-    // Overflow files are written asynchronously by the writer thread, one at
-    // a time. While a write is in progress, the writer thread owns the queue
-    // being written, so write_q is None until the result is received.
-    write_q: Option<VecDeque<Vec<u8>>>,
-    write_q_bytes: usize,
-    /// Number of the file being written. Valid while writing is true.
-    write_num: i64,
-    writing: bool,
+    /// Overflow files are written asynchronously by the writer thread.
+    write: WriteState,
     /// The last write error. It makes the next flush synchronous.
     write_err: Option<Error>,
 
@@ -648,37 +719,14 @@ struct EventLoop {
 }
 
 impl EventLoop {
-    fn run(mut self, ch: Channels) -> Result<()> {
-        let (job_tx, job_rx) = unbounded::<WriteJob>();
-        let (write_done_tx, write_done_rx) = unbounded::<WriteResult>();
-        let gzip = self.gzip;
-        let dispatch = tracing::dispatcher::get_default(Dispatch::clone);
-        let writer_thread = thread::Builder::new()
-            .name(format!(
-                "{}-writer",
-                thread::current().name().unwrap_or("cascadeq")
-            ))
-            .spawn(move || {
-                tracing::dispatcher::with_default(&dispatch, || {
-                    let mut writer = FileWriter::new();
-                    for job in job_rx {
-                        let res = writer.save(&job.path, &job.items, gzip, false);
-                        if write_done_tx.send((job.items, res)).is_err() {
-                            break;
-                        }
-                    }
-                });
-            });
-        let writer_thread = match writer_thread {
-            Ok(handle) => handle,
+    fn run(mut self, ch: &Channels) -> Result<()> {
+        let (writer_thread, mut writes) = match spawn_writer(self.gzip) {
+            Ok(writer) => writer,
             Err(err) => {
-                let err = Error::io("spawn writer thread for", &self.dir, err);
-                return Error::join(vec![err]).and(self.shutdown());
+                let mut errs = vec![Error::io("spawn writer thread for", &self.dir, err)];
+                errs.extend(self.shutdown().err());
+                return Error::join(flatten(errs));
             }
-        };
-        let mut writes = Writes {
-            job_tx: Some(job_tx),
-            done_rx: write_done_rx,
         };
 
         if !self.files.is_empty() {
@@ -744,10 +792,10 @@ impl EventLoop {
                     let _ = oper.send(&ch.empty_tx, ());
                 }
                 WRITE_DONE_OP => {
-                    let (items, res) = oper
+                    let done = oper
                         .recv(&write_done)
                         .expect("overflow writer thread exited");
-                    self.write_complete(items, res);
+                    self.write_complete(done);
                 }
                 SNAP_OP => {
                     let _ = oper.recv(snap_tick.as_ref().expect("snapshot ticker"));
@@ -773,16 +821,8 @@ impl EventLoop {
                 self.snap_count += 1;
                 let mut res = Ok(());
                 for item in items {
-                    let size = item.len();
-                    if size < self.min_item_size || size > self.max_item_size {
-                        res = Err(Error::InvalidItemSize {
-                            size,
-                            min: self.min_item_size,
-                            max: self.max_item_size,
-                        });
-                        break;
-                    }
-                    res = self.put_item(writes, item);
+                    res = check_item_size(item.len(), self.min_item_size, self.max_item_size)
+                        .and_then(|()| self.put_item(writes, item));
                     if res.is_err() {
                         break;
                     }
@@ -809,7 +849,6 @@ impl EventLoop {
                     tail_q_bytes: self.tail_bytes,
                     tail_q_len: self.tail.len(),
                     files: self.file_names(),
-                    closed: false,
                 }));
             }
         }
@@ -826,7 +865,7 @@ impl EventLoop {
     fn put_item(&mut self, writes: &mut Writes, item: Vec<u8>) -> Result<()> {
         let size = item.len();
         if self.files.is_empty() && self.tail.is_empty() {
-            if self.head.len() < self.max_items && self.head_bytes < self.max_bytes {
+            if self.head_has_room() {
                 self.head.push_back(item);
                 self.head_bytes += size;
             } else {
@@ -835,22 +874,19 @@ impl EventLoop {
             }
             return Ok(());
         }
-        if self.tail.len() < self.max_items && self.tail_bytes < self.max_bytes {
+        if self.tail_has_room() {
             self.tail.push_back(item);
             self.tail_bytes += size;
             return Ok(());
         }
         // The tail queue is full. Shift items into the head queue if
         // possible, otherwise flush the tail queue to disk.
-        if self.files.is_empty()
-            && self.head.len() < self.max_items
-            && self.head_bytes < self.max_bytes
-        {
+        if self.files.is_empty() && self.head_has_room() {
             while let Some(moved) = self.tail.pop_front() {
                 self.head_bytes += moved.len();
                 self.tail_bytes -= moved.len();
                 self.head.push_back(moved);
-                if self.head.len() >= self.max_items || self.head_bytes >= self.max_bytes {
+                if !self.head_has_room() {
                     break;
                 }
             }
@@ -860,6 +896,23 @@ impl EventLoop {
         self.tail.push_back(item);
         self.tail_bytes += size;
         Ok(())
+    }
+
+    fn head_has_room(&self) -> bool {
+        self.head.len() < self.max_items && self.head_bytes < self.max_bytes
+    }
+
+    fn tail_has_room(&self) -> bool {
+        self.tail.len() < self.max_items && self.tail_bytes < self.max_bytes
+    }
+
+    /// Returns the number of the file being written, if a write is in
+    /// progress.
+    fn writing_file(&self) -> Option<i64> {
+        match self.write {
+            WriteState::Idle(_) => None,
+            WriteState::Writing { file_num, .. } => Some(file_num),
+        }
     }
 
     /// Refills the empty head queue from the next overflow file, or else
@@ -877,7 +930,7 @@ impl EventLoop {
                 if self.files.is_empty() {
                     let path = self.file_path(tail_snap_num);
                     if let Err(err) = file::remove_if_exists(&path) {
-                        error!(err = %err, "failed to remove snapshot");
+                        error!(err = %Report(&err), "failed to remove snapshot");
                     }
                 }
                 bytes_loaded
@@ -950,18 +1003,16 @@ impl EventLoop {
             // as a regular overflow file instead of a tail snapshot. The tail
             // cannot move directly to the head anyway, so this avoids writing
             // both a tail snapshot and, after another put, an overflow file.
-            if !self.files.is_empty()
-                && (self.tail.len() >= self.max_items || self.tail_bytes >= self.max_bytes)
-            {
+            if !self.files.is_empty() && !self.tail_has_room() {
                 match self.save_tail_to_next_file() {
                     Ok(()) => self.tail_bytes = 0,
-                    Err(err) => error!(err = %err, "failed to save tail queue to file"),
+                    Err(err) => error!(err = %Report(&err), "failed to save tail queue to file"),
                 }
                 snapshot_tail = false;
             }
 
             if let Err(err) = self.snapshot_mem_queue(snapshot_tail, false) {
-                error!(err = %err, "failed to save snapshot to file");
+                error!(err = %Report(&err), "failed to save snapshot to file");
                 // Increment so that the next tick sees a changed count and
                 // skips, giving two full intervals before the next attempt.
                 self.snap_count += 1;
@@ -999,40 +1050,43 @@ impl EventLoop {
     fn start_write(&mut self, writes: &mut Writes) {
         let file_num = self.next_file_num();
         let path = self.file_path(file_num);
-        let mut items = self
-            .write_q
-            .take()
-            .expect("start_write called while a write is in progress");
-        mem::swap(&mut items, &mut self.tail);
-        self.write_q_bytes = mem::take(&mut self.tail_bytes);
+        let bytes = mem::take(&mut self.tail_bytes);
+        let writing = WriteState::Writing { file_num, bytes };
+        let WriteState::Idle(empty) = mem::replace(&mut self.write, writing) else {
+            unreachable!("start_write called while a write is in progress");
+        };
+        let items = mem::replace(&mut self.tail, empty);
         self.files.push_back(file_num);
-        self.write_num = file_num;
-        self.writing = true;
         let job_tx = writes.job_tx.as_ref().expect("writer thread running");
         if let Err(err) = job_tx.send(WriteJob { path, items }) {
-            self.write_complete(err.0.items, Err(Error::Panicked));
+            self.write_complete(WriteResult {
+                items: err.0.items,
+                result: Err(Error::WriterExited),
+            });
         }
     }
 
     /// Handles the result of an overflow write.
-    fn write_complete(&mut self, mut items: VecDeque<Vec<u8>>, res: Result<()>) {
-        self.writing = false;
+    fn write_complete(&mut self, done: WriteResult) {
+        let WriteResult { mut items, result } = done;
+        let WriteState::Writing { file_num, bytes } = self.write else {
+            unreachable!("write completed while no write is in progress");
+        };
         debug_assert_eq!(
             self.files.back(),
-            Some(&self.write_num),
+            Some(&file_num),
             "file being written is not the last queue file, files: {:?}",
             self.file_names()
         );
-        match res {
+        match result {
             Ok(()) => {
                 items.clear();
-                self.write_q = Some(items);
-                self.write_q_bytes = 0;
+                self.write = WriteState::Idle(items);
                 self.write_err = None;
             }
             Err(err) => {
-                let path = self.file_path(self.write_num);
-                error!(path = %path.display(), err = %err, "failed to write overflow file");
+                let path = self.file_path(file_num);
+                error!(path = %path.display(), err = %Report(&err), "failed to write overflow file");
                 // The failed write did not replace any file already at its
                 // path. That can only be a tail snapshot written while this
                 // was the next file number, and it is stale because the items
@@ -1040,18 +1094,18 @@ impl EventLoop {
                 // reset before it is overwritten, which would leave it to be
                 // replayed after the queue is reopened.
                 if let Err(err) = file::remove_if_exists(&path) {
-                    error!(path = %path.display(), err = %err, "failed to remove stale snapshot");
+                    error!(path = %path.display(), err = %Report(&err), "failed to remove stale snapshot");
                 }
                 // No other file is added while a write is in progress, so the
                 // failed file is the last one.
-                if self.files.back() == Some(&self.write_num) {
+                if self.files.back() == Some(&file_num) {
                     self.files.pop_back();
                 }
                 // The items are older than everything in the tail queue, so
                 // put them in front of it to keep them in order.
                 items.append(&mut self.tail);
-                self.write_q = Some(mem::replace(&mut self.tail, items));
-                self.tail_bytes += mem::take(&mut self.write_q_bytes);
+                self.write = WriteState::Idle(mem::replace(&mut self.tail, items));
+                self.tail_bytes += bytes;
                 self.write_err = Some(err);
             }
         }
@@ -1059,12 +1113,12 @@ impl EventLoop {
 
     /// Waits for any in-progress write to complete.
     fn finish_write(&mut self, writes: &mut Writes) {
-        if self.writing {
-            let (items, res) = writes
+        if self.writing_file().is_some() {
+            let done = writes
                 .done_rx
                 .recv()
                 .expect("overflow writer thread exited");
-            self.write_complete(items, res);
+            self.write_complete(done);
         }
     }
 
@@ -1091,7 +1145,7 @@ impl EventLoop {
 
     /// Loads the next readable file into the empty head queue. On error the
     /// file is renamed with the .bad extension rather than deleted. A
-    /// partial read keeps the items that were loaded. If await_write is
+    /// partial read keeps the items that were loaded. If `await_write` is
     /// true, a file that is still being written is waited for before it is
     /// read. Returns the number of item bytes loaded.
     fn load_queue_from_file(&mut self, writes: &mut Writes, await_write: bool) -> usize {
@@ -1100,7 +1154,7 @@ impl EventLoop {
             if !self.head.is_empty() {
                 break;
             }
-            if await_write && self.writing && file_num == self.write_num {
+            if await_write && self.writing_file() == Some(file_num) {
                 // If the write fails, its file is removed from files.
                 self.finish_write(writes);
                 if self.files.is_empty() {
@@ -1110,41 +1164,42 @@ impl EventLoop {
             let file_num = self.files.pop_front().expect("files not empty");
             let mut path = self.file_path(file_num);
 
-            let (mut loaded, mut res) = self.read_file(&path);
+            let mut res = self.read_file(&path);
             if let Err(ReadError::NotFound) = res {
                 // The gzip setting may have changed since the file was
                 // written. Try the opposite extension before giving up.
                 path = file::toggle_gzip_ext(&path);
-                (loaded, res) = self.read_file(&path);
-                if let Err(ReadError::NotFound) = res {
+                res = self.read_file(&path);
+            }
+            match res {
+                Ok(loaded) => bytes_loaded = loaded,
+                Err(ReadError::NotFound) => {
                     bytes_loaded = 0;
                     continue; // read next file
                 }
-            }
-            bytes_loaded = loaded;
-            match res {
                 Err(ReadError::IsDirectory) => {
+                    bytes_loaded = 0;
                     error!(path = %path.display(), err = "queue file is a directory", "failed to load file");
                     continue; // read next file
                 }
-                Err(ReadError::Other(err)) => {
-                    error!(path = %path.display(), err, "failed to load file");
-                    handle_read_error(&path);
+                Err(ReadError::Failed { loaded, source }) => {
+                    bytes_loaded = loaded;
+                    error!(path = %path.display(), err = %source, "failed to load file");
+                    quarantine_bad_file(&path);
                     continue; // read next file
                 }
-                Err(ReadError::NotFound) | Ok(()) => {}
             }
             if let Err(err) = file::remove(&path) {
                 error!(path = %path.display(), err = %err, "failed to remove file");
                 if err.kind() != ErrorKind::NotFound {
-                    handle_read_error(&path);
+                    quarantine_bad_file(&path);
                 }
             }
         }
         bytes_loaded
     }
 
-    fn read_file(&mut self, path: &Path) -> (usize, Result<(), ReadError>) {
+    fn read_file(&mut self, path: &Path) -> Result<usize, ReadError> {
         file::read_queue_file(path, self.min_item_size, self.max_item_size, &mut self.head)
     }
 
@@ -1173,7 +1228,7 @@ impl EventLoop {
     }
 
     /// Writes the head queue to file 0, which is always loaded first, and,
-    /// if snapshot_tail is true, the tail queue to the next file number. An
+    /// if `snapshot_tail` is true, the tail queue to the next file number. An
     /// empty queue's snapshot file is removed instead.
     fn snapshot_mem_queue(&mut self, snapshot_tail: bool, sync: bool) -> Result<()> {
         let mut errs = Vec::new();
@@ -1243,7 +1298,7 @@ const WRITE_DONE_OP: usize = 1;
 const OUT_OR_EMPTY_OP: usize = 2;
 const SNAP_OP: usize = 3;
 
-/// Builds the event loop's [`Select`], with out_or_empty adding the send on
+/// Builds the event loop's [`Select`], with `out_or_empty` adding the send on
 /// either the out or the empty channel.
 fn build_select<'a>(
     req_rx: &'a Receiver<Request>,
@@ -1312,6 +1367,39 @@ fn select_spinning<'a>(sel: &mut Select<'a>, requests: &mut Select<'a>) -> Selec
     }
 }
 
+/// Starts the thread that writes overflow files, and returns its handle and
+/// the event loop's ends of the channels to it.
+fn spawn_writer(gzip: bool) -> std::io::Result<(JoinHandle<()>, Writes)> {
+    let (job_tx, job_rx) = unbounded::<WriteJob>();
+    let (done_tx, done_rx) = unbounded::<WriteResult>();
+    let dispatch = tracing::dispatcher::get_default(Dispatch::clone);
+    let handle = thread::Builder::new()
+        .name(format!(
+            "{}-writer",
+            thread::current().name().unwrap_or("cascadeq")
+        ))
+        .spawn(move || {
+            tracing::dispatcher::with_default(&dispatch, || {
+                let mut writer = FileWriter::new();
+                for job in job_rx {
+                    let result = writer.save(&job.path, &job.items, gzip, false);
+                    let done = WriteResult {
+                        items: job.items,
+                        result,
+                    };
+                    if done_tx.send(done).is_err() {
+                        break;
+                    }
+                }
+            });
+        })?;
+    let writes = Writes {
+        job_tx: Some(job_tx),
+        done_rx,
+    };
+    Ok((handle, writes))
+}
+
 /// The event loop's ends of the channels to the writer thread.
 struct Writes {
     /// Sends jobs to the writer thread. Dropping it stops the thread.
@@ -1321,7 +1409,7 @@ struct Writes {
 
 /// Renames a file that could not be read with the .bad extension. If a file
 /// by that name is a directory, a number suffix from .1 to .9 is added.
-fn handle_read_error(path: &Path) {
+fn quarantine_bad_file(path: &Path) {
     let bad_path = file::path_with_suffix(path, file::BAD_FILE_EXT);
     let mut new_path = bad_path.clone();
     let mut n = 0;

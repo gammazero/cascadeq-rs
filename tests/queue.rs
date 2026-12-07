@@ -38,17 +38,10 @@ fn bad_save_dir() {
     assert!(q.dir().is_dir(), "expected {} to exist", q.dir().display());
     q.close().unwrap();
 
-    let err = Queue::new("~not-a-user-0932488/foo").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("cannot expand user-specific home dir"),
-        "{err}"
-    );
-
     let err = Queue::new(tmp.path().join("no-such-dir").join("my-queue")).unwrap_err();
     assert_eq!(err.io_kind(), Some(ErrorKind::NotFound), "{err}");
     assert!(
-        err.to_string()
+        chain(&err)
             .to_lowercase()
             .contains("no such file or directory"),
         "{err}"
@@ -63,23 +56,23 @@ fn bad_save_dir() {
         let err = Queue::new(&wr_only_dir).unwrap_err();
         assert_eq!(err.io_kind(), Some(ErrorKind::PermissionDenied), "{err}");
         assert!(
-            err.to_string().to_lowercase().contains("permission denied"),
+            chain(&err).to_lowercase().contains("permission denied"),
             "{err}"
         );
     }
 }
 
+/// The directory path is used as given, without cleaning it or expanding a
+/// leading "~".
 #[test]
-fn home_dir_expansion() {
-    let Some(home) = std::env::home_dir() else {
-        return;
-    };
-    let name = format!("cascadeq-home-test-{}", std::process::id());
-    let q = Queue::new(format!("~/{name}")).unwrap();
-    assert_eq!(q.dir(), home.join(&name));
-    assert_eq!(q.name(), name);
+fn dir_used_as_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join(".").join("~");
+    let q = Queue::new(&dir).unwrap();
+    assert_eq!(q.dir().as_os_str(), dir.as_os_str());
+    assert_eq!(q.name(), "~");
+    assert!(tmp.path().join("~").is_dir());
     q.close().unwrap();
-    fs::remove_dir_all(home.join(&name)).unwrap();
 }
 
 #[test]
@@ -98,7 +91,7 @@ fn async_write_read_wait() {
         } else {
             loop {
                 dst.clear();
-                if q.drain(&mut dst, 7) == 0 {
+                if q.drain(&mut dst, 7).unwrap() == 0 {
                     break;
                 }
                 for data in &dst {
@@ -109,7 +102,7 @@ fn async_write_read_wait() {
         }
         assert_eq!(rdn, wrn, "round {i}");
     }
-    assert_empty(&q.stats());
+    assert_empty(&q.stats().unwrap());
 }
 
 #[test]
@@ -122,19 +115,19 @@ fn async_write_failure_recovery() {
     // Fill memory, then put one more item to start an overflow write that
     // fails.
     let mut wrn = put_n(&q, 33, 0);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!((stats.tail_q_len, stats.files.len()), (17, 0), "{stats:?}");
 
     // Restore the directory. The next flush retries the failed write, which
     // now succeeds.
     fs::create_dir(&dir).unwrap();
     wrn = put_n(&q, 1, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!((stats.tail_q_len, stats.files.len()), (1, 1), "{stats:?}");
 
     // Subsequent overflow writes are asynchronous again.
     wrn = put_n(&q, 16, wrn);
-    assert_eq!(q.stats().files.len(), 2);
+    assert_eq!(q.stats().unwrap().files.len(), 2);
 
     // All items are read back in order.
     assert_eq!(get_all(&q, 0), wrn);
@@ -157,7 +150,7 @@ fn disappearing_overflow_dir() {
     q.put("hello").unwrap();
     // Wait for the failed write. Its items are returned to the tail queue,
     // leaving it over-full.
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!((stats.tail_q_len, stats.files.len()), (17, 0), "{stats:?}");
     // This put retries the failed write synchronously, which fails and is
     // reported.
@@ -179,7 +172,7 @@ fn disappearing_overflow_dir() {
         .unwrap();
 
     // Stats waits for the event loop to load the head file.
-    assert_eq!(q.stats().files.len(), 3);
+    assert_eq!(q.stats().unwrap().files.len(), 3);
 
     fs::remove_dir_all(&disappear_dir).unwrap();
 
@@ -217,6 +210,22 @@ fn bad_size_limits() {
         err.to_string().contains("too small for minimum item size"),
         "{err}"
     );
+
+    // Zero is rejected, not ignored.
+    let zero_options = [
+        Queue::builder(tmp.path()).max_memory(0),
+        Queue::builder(tmp.path()).max_mem_items(0),
+        Queue::builder(tmp.path()).max_item_size(0),
+        Queue::builder(tmp.path()).snapshot_interval(Duration::ZERO),
+    ];
+    for b in zero_options {
+        let err = b.build().unwrap_err();
+        assert!(matches!(err, Error::InvalidConfig(_)), "{err}");
+        assert!(
+            err.to_string().contains("zero") || err.to_string().contains("between 1"),
+            "{err}"
+        );
+    }
 }
 
 #[test]
@@ -226,7 +235,7 @@ fn bad_file_names() {
         fs::write(tmp.path().join(name), b"").unwrap();
     }
     let q = make_queue(Queue::builder(tmp.path()));
-    assert!(q.stats().files.is_empty());
+    assert!(q.stats().unwrap().files.is_empty());
 }
 
 /// Checks that creating a queue removes the temp files left by atomic queue
@@ -258,7 +267,7 @@ fn remove_orphaned_temp_files() {
     }
 
     let q = make_queue(Queue::builder(dir));
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert!(stats.files.is_empty(), "{:?}", stats.files);
 
     keep.sort();
@@ -349,8 +358,9 @@ fn basic_operation() {
     // Close is idempotent.
     q.close().unwrap();
 
-    let stats = q.stats();
-    assert!(stats.closed && stats.max_q_len == 0 && stats.max_q_bytes == 0);
+    assert!(matches!(q.stats(), Err(Error::Closed)));
+    let mut dst = Vec::new();
+    assert!(matches!(q.drain(&mut dst, 1), Err(Error::Closed)));
 }
 
 /// Exercises put from many threads at once. Each caller must receive its own
@@ -440,7 +450,7 @@ fn put_batch() {
     let overflow: Vec<String> = (0..=MAX_MEM_ITEMS).map(msg).collect();
     q.put_batch(overflow.clone()).unwrap();
     assert!(
-        !q.stats().files.is_empty(),
+        !q.stats().unwrap().files.is_empty(),
         "expected at least one overflow file"
     );
     for want in &overflow {
@@ -464,21 +474,21 @@ fn drain() {
     let mut dst = Vec::new();
 
     // Drain on an empty queue returns 0.
-    assert_eq!(q.drain(&mut dst, 4), 0);
+    assert_eq!(q.drain(&mut dst, 4).unwrap(), 0);
 
     // Drain with max 0 returns 0 and does not consume items.
     q.put("probe").unwrap();
-    assert_eq!(q.drain(&mut dst, 0), 0);
+    assert_eq!(q.drain(&mut dst, 0).unwrap(), 0);
     assert_eq!(q.out().recv().unwrap(), b"probe");
 
     // Drain takes up to max items and preserves order.
     put_n(&q, 6, 0);
-    assert_eq!(q.drain(&mut dst, 4), 4);
+    assert_eq!(q.drain(&mut dst, 4).unwrap(), 4);
     for (i, got) in dst.iter().enumerate() {
         assert_eq!(String::from_utf8_lossy(got), msg(i));
     }
     // Items are appended to dst. 2 remain.
-    assert_eq!(q.drain(&mut dst, 4), 2);
+    assert_eq!(q.drain(&mut dst, 4).unwrap(), 2);
     assert_eq!(dst.len(), 6);
     assert_eq!(dst[5], msg(5).as_bytes());
 
@@ -486,16 +496,16 @@ fn drain() {
     put_n(&q, 3, 0);
     assert_eq!(q.out().recv().unwrap(), msg(0).as_bytes());
     dst.clear();
-    q.drain(&mut dst, 8); // drain the rest
+    q.drain(&mut dst, 8).unwrap(); // drain the rest
 
     // Drain triggers tail to head promotion. Items 0-15 fill the head queue,
     // and item 16 goes to the tail queue.
     put_n(&q, MAX_Q + 1, 0);
     dst.clear();
-    assert_eq!(q.drain(&mut dst, MAX_Q), MAX_Q);
+    assert_eq!(q.drain(&mut dst, MAX_Q).unwrap(), MAX_Q);
     // The next drain must find the tail queue item.
     dst.clear();
-    assert_eq!(q.drain(&mut dst, 4), 1);
+    assert_eq!(q.drain(&mut dst, 4).unwrap(), 1);
     assert_eq!(dst[0], msg(MAX_Q).as_bytes());
 
     q.clear().unwrap();
@@ -503,26 +513,26 @@ fn drain() {
     // Drain triggers loading a file. 33 items: head=0-15, file 1=16-31,
     // tail=32.
     put_n(&q, MAX_MEM_ITEMS + 1, 0);
-    assert_eq!(q.stats().files.len(), 1);
+    assert_eq!(q.stats().unwrap().files.len(), 1);
     // Drain the head queue (0-15). This loads file 1 into the head queue.
     dst.clear();
-    assert_eq!(q.drain(&mut dst, MAX_Q), MAX_Q);
+    assert_eq!(q.drain(&mut dst, MAX_Q).unwrap(), MAX_Q);
     // Drain the items loaded from file 1 (16-31).
     dst.clear();
-    assert_eq!(q.drain(&mut dst, MAX_Q), MAX_Q);
+    assert_eq!(q.drain(&mut dst, MAX_Q).unwrap(), MAX_Q);
     for (i, got) in dst.iter().enumerate() {
         assert_eq!(String::from_utf8_lossy(got), msg(MAX_Q + i));
     }
     // 1 item remains (item 32 from the tail queue).
     dst.clear();
-    assert_eq!(q.drain(&mut dst, 4), 1);
+    assert_eq!(q.drain(&mut dst, 4).unwrap(), 1);
 
-    // Drain returns 0 after close.
+    // Drain returns Closed after close.
     let tmp2 = tempfile::tempdir().unwrap();
     let q2 = Queue::new(tmp2.path()).unwrap();
     q2.put("x").unwrap();
     q2.close().unwrap();
-    assert_eq!(q2.drain(&mut dst, 4), 0);
+    assert!(matches!(q2.drain(&mut dst, 4), Err(Error::Closed)));
 }
 
 #[test]
@@ -536,7 +546,7 @@ fn clear() {
     );
 
     put_n(&q, 65, 0);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert!(!stats.files.is_empty(), "should have overflow files");
     assert!(stats.head_q_len != 0, "should have items in head queue");
 
@@ -552,7 +562,7 @@ fn clear() {
         recv(q.empty()) -> _ => {}
     }
     assert_eq!(dir_names(q.dir()), Vec::<String>::new());
-    assert_empty(&q.stats());
+    assert_empty(&q.stats().unwrap());
 
     // Create directories with a file, so that removing the files by those
     // names fails. The one for cq-2.dat is made first, because an idle
@@ -560,12 +570,12 @@ fn clear() {
     let dir2 = q.dir().join("cq-2.dat");
     make_blocking_dir(&dir2);
     put_n(&q, 33, 0);
-    assert_eq!(q.stats().files.len(), 1);
+    assert_eq!(q.stats().unwrap().files.len(), 1);
     let dir1 = q.dir().join("cq-1.dat");
     fs::remove_file(&dir1).unwrap();
     make_blocking_dir(&dir1);
 
-    let err = q.clear().unwrap_err().to_string();
+    let err = chain(&q.clear().unwrap_err());
     assert!(err.contains("cq-1.dat: Directory not empty"), "{err}");
     assert!(err.contains("cq-2.dat: Directory not empty"), "{err}");
 
@@ -799,7 +809,7 @@ fn change_size_across_save() {
     read_all(&q);
 
     q.clear().unwrap();
-    assert_empty(&q.stats());
+    assert_empty(&q.stats().unwrap());
 }
 
 #[test]
@@ -812,29 +822,29 @@ fn all_io_loop() {
         .build()
         .unwrap();
 
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.max_q_len, MAX_MEM_ITEMS / 2);
     assert_empty(&stats);
 
     let (mut rdn, mut wrn) = (0, 0);
 
     wrn = put_n(&q, 16, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.head_q_len, stats.max_q_len,
         "head queue should be full"
     );
 
     wrn = put_n(&q, 8, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!((stats.head_q_len, stats.tail_q_len), (16, 8));
 
     rdn = get_n(&q, 4, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!((stats.head_q_len, stats.tail_q_len), (12, 8));
 
     wrn = put_n(&q, 8, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.tail_q_len, stats.max_q_len,
         "tail queue should be full"
@@ -843,7 +853,7 @@ fn all_io_loop() {
 
     // Shifts 4 items from the tail queue to the head queue.
     wrn = put_n(&q, 1, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.head_q_len, stats.max_q_len,
         "head queue should be full"
@@ -851,16 +861,16 @@ fn all_io_loop() {
     assert_eq!(stats.tail_q_len, 13);
 
     rdn = get_n(&q, 15, rdn);
-    assert_eq!(q.stats().head_q_len, 1);
+    assert_eq!(q.stats().unwrap().head_q_len, 1);
 
     // Emptying the head queue swaps it with the tail queue.
     rdn = get_n(&q, 1, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.head_q_len, 13);
     assert_eq!((stats.tail_q_len, stats.tail_q_bytes), (0, 0));
 
     wrn = put_n(&q, 3, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.head_q_len, stats.max_q_len,
         "head queue should be full"
@@ -868,7 +878,7 @@ fn all_io_loop() {
     assert_eq!(stats.tail_q_len, 0);
 
     wrn = put_n(&q, 16, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.tail_q_len, stats.max_q_len,
         "tail queue should be full"
@@ -876,13 +886,13 @@ fn all_io_loop() {
 
     // One more item makes the tail queue save to a file.
     wrn = put_n(&q, 1, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 1);
     assert_eq!(stats.tail_q_len, 1);
 
     // Emptying the head queue loads it from the file.
     rdn = get_n(&q, 16, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.head_q_len, stats.max_q_len,
         "head queue should be full"
@@ -892,7 +902,7 @@ fn all_io_loop() {
 
     // 32 more items save 2 files.
     put_n(&q, 32, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 2);
     assert_eq!(stats.tail_q_len, 1);
     assert_eq!(
@@ -901,11 +911,11 @@ fn all_io_loop() {
     );
 
     q.clear().unwrap();
-    assert_empty(&q.stats());
+    assert_empty(&q.stats().unwrap());
     wrn = rdn;
 
     wrn = put_n(&q, 20, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         stats.head_q_len, stats.max_q_len,
         "head queue should be full"
@@ -916,7 +926,7 @@ fn all_io_loop() {
     assert_eq!(dir_names(dir).len(), 2, "expected 2 snapshot files");
 
     let q = make_queue(Queue::builder(dir).max_mem_items(MAX_MEM_ITEMS));
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 1);
     assert_eq!(
         stats.head_q_len, stats.max_q_len,
@@ -924,7 +934,7 @@ fn all_io_loop() {
     );
 
     rdn = get_n(&q, 20, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         (stats.head_q_len, stats.tail_q_len, stats.files.len()),
         (0, 0, 0)
@@ -935,7 +945,7 @@ fn all_io_loop() {
     put_n(&q, 50, wrn);
     rdn = get_all(&q, rdn);
     assert_eq!(rdn, rdn_before + 50);
-    assert_empty(&q.stats());
+    assert_empty(&q.stats().unwrap());
 }
 
 #[test]
@@ -949,7 +959,7 @@ fn missing_and_empty_files() {
         .build()
         .unwrap();
     let wrn = put_n(&q, 129, 0);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     q.close().unwrap();
 
     // Stats was taken before close, so it is missing file 0. This deletes
@@ -972,17 +982,17 @@ fn missing_and_empty_files() {
     // file 5. The next item to read is 96.
     let mut rdn = 96;
     // The truncated file was removed when the head queue emptied.
-    assert_eq!(q.stats().files.len(), 2);
+    assert_eq!(q.stats().unwrap().files.len(), 2);
 
     rdn = get_n(&q, 33, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         (stats.head_q_len, stats.tail_q_len, stats.files.len()),
         (0, 0, 0)
     );
 
     put_n(&q, 129, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     let base = name.file_name().unwrap().to_str().unwrap();
     assert!(
         stats.files.iter().any(|f| f == base),
@@ -994,7 +1004,7 @@ fn missing_and_empty_files() {
     );
 
     rdn = get_all(&q, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         (stats.head_q_len, stats.tail_q_len, stats.files.len()),
         (0, 0, 0)
@@ -1008,14 +1018,14 @@ fn missing_and_empty_files() {
     let tmp2 = tempfile::tempdir().unwrap();
     let q = make_queue(Queue::builder(tmp2.path()).max_mem_items(MAX_MEM_ITEMS));
     put_n(&q, 129, 0);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     fs::remove_file(q.dir().join(&stats.files[2])).unwrap();
 
     // Read 48 items, loading from files 0, 1, 2.
     get_n(&q, 48, 0);
-    assert_eq!(q.stats().files.len(), 3);
+    assert_eq!(q.stats().unwrap().files.len(), 3);
     let rdn = get_all(&q, 64);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!((stats.head_q_len, stats.tail_q_len), (0, 0));
     assert_eq!(rdn, 129);
 }
@@ -1024,13 +1034,13 @@ fn missing_and_empty_files() {
 /// with f. Reading must skip the items of the corrupt file.
 fn check_corrupt_first_file(q: &Queue, wrn: &mut usize, rdn: &mut usize, f: impl FnOnce(&Path)) {
     *wrn = put_n(q, 64, *wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 2, "expected 2 files saved");
     f(&q.dir().join(&stats.files[0]));
     *rdn = get_n(q, 16, *rdn);
     *rdn += 16; // skip the corrupt file
     *rdn = get_n(q, 1, *rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert!(
         stats.files.is_empty(),
         "should not have any overflow files: {:?}",
@@ -1077,7 +1087,7 @@ fn corrupted_files() {
 
     // Corrupt record length and prevent the corrupt file from being renamed.
     put_n(&q, 64, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 2);
     let corrupt = dir.join(&stats.files[0]);
     truncate(&corrupt, 2);
@@ -1087,7 +1097,7 @@ fn corrupted_files() {
     rdn = get_n(&q, 16, rdn);
     rdn += 16; // skip the corrupt file
     get_n(&q, 1, rdn);
-    assert!(q.stats().files.is_empty());
+    assert!(q.stats().unwrap().files.is_empty());
     // The bad file was renamed with .bad.1 to avoid the existing .bad.
     let rename1 = cascadeq_path(&rename, ".1");
     assert!(rename1.exists(), "did not find {}", rename1.display());
@@ -1104,7 +1114,7 @@ fn corrupted_files() {
     );
     // Create overflow files, and corrupt them.
     let wrn = put_n(&q, 70, 0);
-    let files = q.stats().files;
+    let files = q.stats().unwrap().files;
     for name in &files {
         truncate(&dir.join(name), 0);
     }
@@ -1116,7 +1126,7 @@ fn corrupted_files() {
     // so the tail snapshot is removed and only the head snapshot is left.
     get_n(&q, 16, 0);
     assert!(
-        q.stats().files.is_empty(),
+        q.stats().unwrap().files.is_empty(),
         "expected all overflow files to be gone"
     );
     assert_eq!(
@@ -1129,7 +1139,7 @@ fn corrupted_files() {
 
     // Renaming bad files is limited to 9 retries.
     put_n(&q, 64, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 2);
     let corrupt = dir.join(&stats.files[0]);
     truncate(&corrupt, 2);
@@ -1142,7 +1152,7 @@ fn corrupted_files() {
     }
     let rdn = get_n(&q, 16, 70);
     get_n(&q, 1, rdn + 16); // skip the corrupt file
-    assert!(q.stats().files.is_empty());
+    assert!(q.stats().unwrap().files.is_empty());
     assert!(
         !cascadeq_path(&rename, ".10").exists(),
         "should not have bad file \".bad.10\""
@@ -1184,7 +1194,7 @@ fn shift_respects_byte_limit() {
     put_n(&q, 10, 10); // fills the tail queue
     get_n(&q, 5, 0); // head queue has room for 5 items
     put_n(&q, 1, 20); // shifts 5 items into the head queue
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.head_q_bytes, 60, "{stats:?}");
     assert_eq!(stats.head_q_len, 10, "{stats:?}");
     assert_eq!(stats.tail_q_len, 6, "{stats:?}");
@@ -1208,7 +1218,7 @@ fn fast_wr_slow_rd_slow_wr_fast_rd() {
         wrn = put_n(&q, 1, wrn);
     }
     get_n(&q, 1, rdn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         (stats.head_q_len, stats.tail_q_len, stats.files.len()),
         (0, 0, 0)
@@ -1252,7 +1262,7 @@ fn stress() {
     }
     check(q.out().recv().unwrap());
 
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(
         (stats.head_q_len, stats.tail_q_len, stats.files.len()),
         (0, 0, 0)
@@ -1275,11 +1285,11 @@ fn zero_length() {
     };
 
     recv_empty_item();
-    assert_eq!(q.stats().files.len(), 3);
+    assert_eq!(q.stats().unwrap().files.len(), 3);
     for _ in 0..32 {
         recv_empty_item();
     }
-    assert_eq!(q.stats().files.len(), 1);
+    assert_eq!(q.stats().unwrap().files.len(), 1);
 }
 
 #[test]
@@ -1314,11 +1324,11 @@ fn snapshot() {
     // No items are redelivered after reading in snapshots.
     let q = make_queue(builder.clone());
     assert_eq!(get_all(&q, rdn), wrn);
-    assert!(q.stats().files.is_empty());
+    assert!(q.stats().unwrap().files.is_empty());
 
     // Tail snapshot optimization.
     put_n(&q, 48, wrn);
-    let stats = q.stats();
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 1);
     assert!(
         stats.tail_q_bytes >= stats.max_q_bytes || stats.tail_q_len >= stats.max_q_len,
@@ -1327,8 +1337,8 @@ fn snapshot() {
     // Wait for a snapshot. An overflow file is created instead of a tail
     // snapshot. Stats is not activity, so polling it does not delay the
     // snapshot.
-    wait_for("idle snapshot", || q.stats().files.len() == 2);
-    let stats = q.stats();
+    wait_for("idle snapshot", || q.stats().unwrap().files.len() == 2);
+    let stats = q.stats().unwrap();
     assert_eq!(stats.files.len(), 2, "{:?}", stats.files);
     assert_eq!(
         (stats.tail_q_bytes, stats.tail_q_len),
