@@ -1,11 +1,14 @@
 [package]
 name = "cascadeq"
 version = "0.1.0"
+authors = ["Andrew Gillis <ajg@gammazero.net>"]
 edition = "2024"
 rust-version = "1.85"
 description = "Persistent, disk-backed FIFO queue that runs in memory and overflows to disk"
 license = "MIT"
 readme = "README.md"
+homepage = "https://github.com/gammazero/cascadeq-rs"
+repository = "https://github.com/gammazero/cascadeq-rs"
 keywords = ["queue", "fifo", "persistent", "disk", "overflow"]
 categories = ["data-structures", "concurrency", "filesystem"]
 
