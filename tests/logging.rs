@@ -70,12 +70,12 @@ fn read_waits_for_failed_write() {
     }
 
     let mut dst = Vec::new();
-    assert_eq!(q.drain(&mut dst, ITEM_COUNT + 1), ITEM_COUNT);
+    assert_eq!(q.drain(&mut dst, ITEM_COUNT + 1).unwrap(), ITEM_COUNT);
     for (i, item) in dst.iter().enumerate() {
         assert!(*item == items[i], "item {i} does not match");
     }
     assert!(logs.contents().contains("failed to write overflow file"));
-    assert_empty(&q.stats());
+    assert_empty(&q.stats().unwrap());
 
     // Remove the blocking directory so that the close snapshot succeeds.
     fs::remove_dir_all(&block_dir).unwrap();
@@ -138,7 +138,7 @@ fn failed_write_removes_stale_snapshot() {
         };
         let mut drain = |q: &Queue, n: usize| {
             let mut dst = Vec::new();
-            q.drain(&mut dst, n);
+            q.drain(&mut dst, n).unwrap();
             for item in dst {
                 assert!(item == items[rdn], "item {rdn} does not match");
                 rdn += 1;
@@ -149,7 +149,7 @@ fn failed_write_removes_stale_snapshot() {
         // Items 0-15 fill the head queue and 16-31 fill the tail queue. Item
         // 32 starts the write of items 16-31 to file 1, which succeeds.
         put(&q, 33);
-        assert_eq!(q.stats().files.len(), 1);
+        assert_eq!(q.stats().unwrap().files.len(), 1);
 
         // While idle, the queue snapshots the tail queue (item 32) to file 2.
         let snap_path = dir.join("cq-2.dat.gz");
@@ -206,7 +206,7 @@ fn failed_write_removes_stale_snapshot() {
 
         // Wait for the write of file 2 to fail. Its items return to the tail
         // queue.
-        let stats = q.stats();
+        let stats = q.stats().unwrap();
         assert!(
             logs.contents().contains("failed to write overflow file"),
             "expected write of file 2 to fail"
@@ -227,7 +227,7 @@ fn failed_write_removes_stale_snapshot() {
         // After reopening, the queue must be empty and not replay any item.
         let q = builder.build().unwrap();
         let mut dst = Vec::new();
-        let n = q.drain(&mut dst, ITEM_COUNT);
+        let n = q.drain(&mut dst, ITEM_COUNT).unwrap();
         assert_eq!(n, 0, "reopened queue replayed {n} consumed items");
         q.close().unwrap();
         true
@@ -254,7 +254,7 @@ fn alternative_logger() {
     fs::create_dir(&dir).unwrap();
     fs::write(dir.join("cq-1.dat"), b"bad").unwrap();
     let q = make_queue(Queue::builder(&dir).logger(logs.dispatch(tracing::Level::DEBUG)));
-    q.stats(); // wait for the event loop to load the bad file
+    q.stats().unwrap(); // wait for the event loop to load the bad file
     drop(q);
     let log = logs.contents();
     assert!(log.contains("failed to load file"), "{log}");
@@ -276,7 +276,11 @@ fn logged_errors() {
     );
 
     put_n(&q, MAX_MEM_ITEMS + 1, 0);
-    assert_eq!(q.stats().files.len(), 1, "should have overflow file");
+    assert_eq!(
+        q.stats().unwrap().files.len(),
+        1,
+        "should have overflow file"
+    );
 
     // Create a directory with a file, so that removing a snapshot by that
     // name fails.
@@ -310,7 +314,7 @@ fn snapshot_errors_logged() {
             .logger(logs.dispatch(tracing::Level::INFO)),
     );
     put_n(&q, MAX_MEM_ITEMS + MAX_MEM_ITEMS / 2, 0);
-    q.stats(); // wait for overflow write to finish
+    q.stats().unwrap(); // wait for overflow write to finish
 
     // Directories that hold a file make writing the snapshots fail. The tail
     // queue is full and an overflow file exists, so the tail queue is

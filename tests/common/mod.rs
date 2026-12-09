@@ -38,6 +38,18 @@ pub fn make_queue(b: Builder) -> TestQueue {
     TestQueue(Some(b.build().expect("create queue")))
 }
 
+/// Returns the message of err followed by those of its chain of causes.
+pub fn chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(err) = source {
+        msg.push_str(": ");
+        msg.push_str(&err.to_string());
+        source = err.source();
+    }
+    msg
+}
+
 /// Formats item n as the tests write it.
 pub fn msg(n: usize) -> String {
     format!("{n:06}")

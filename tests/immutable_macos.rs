@@ -62,7 +62,7 @@ fn stale_snapshot_removed(use_clear: bool) {
     // Items 0-15 fill the head queue and 16-31 fill the tail queue. Item 32
     // starts the write of items 16-31 to file 1.
     let wrn = put_n(&q, 33, 0);
-    assert_eq!(q.stats().files.len(), 1);
+    assert_eq!(q.stats().unwrap().files.len(), 1);
 
     // While idle, the queue snapshots the tail queue (item 32) to file 2.
     let snap_path = dir.join("cq-2.dat");
@@ -99,7 +99,7 @@ fn stale_snapshot_removed(use_clear: bool) {
     // After reopening, the queue must be empty and not replay item 32.
     let q = builder.build().unwrap();
     let mut dst = Vec::new();
-    let n = q.drain(&mut dst, wrn);
+    let n = q.drain(&mut dst, wrn).unwrap();
     assert_eq!(n, 0, "reopened queue replayed {n} consumed items: {dst:?}");
     q.close().unwrap();
 }

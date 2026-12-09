@@ -14,9 +14,6 @@ pub enum Error {
     Closed,
     /// The queue directory was not specified.
     DirNotSpecified,
-    /// The directory path starts with `~user`, which cannot be expanded.
-    /// Only a bare `~` prefix is supported.
-    ExpandHome,
     /// The queue directory path exists but is not a directory.
     NotADirectory(PathBuf),
     /// The queue directory cannot be created or written to.
@@ -27,7 +24,7 @@ pub enum Error {
         source: Arc<io::Error>,
     },
     /// A queue file in the queue directory is a directory.
-    IsDirectory(String),
+    IsDirectory(PathBuf),
     /// An item is smaller than the minimum or larger than the maximum item
     /// size.
     InvalidItemSize {
@@ -56,6 +53,8 @@ pub enum Error {
     Multiple(Vec<Error>),
     /// The queue's event loop thread panicked.
     Panicked,
+    /// The queue's overflow writer thread exited unexpectedly.
+    WriterExited,
 }
 
 impl Error {
@@ -80,7 +79,7 @@ impl Error {
 
     /// Combines errors into one, as Go's `errors.Join` does. Returns `Ok` if
     /// there are no errors.
-    pub(crate) fn join(mut errs: Vec<Error>) -> Result<(), Error> {
+    pub(crate) fn join(mut errs: Vec<Error>) -> Result<()> {
         match errs.len() {
             0 => Ok(()),
             1 => Err(errs.pop().expect("one error")),
@@ -94,33 +93,34 @@ impl fmt::Display for Error {
         match self {
             Error::Closed => f.write_str("closed"),
             Error::DirNotSpecified => f.write_str("directory not specified"),
-            Error::ExpandHome => f.write_str("cannot expand user-specific home dir"),
             Error::NotADirectory(dir) => write!(f, "not a directory: {}", dir.display()),
-            Error::DirNotWritable { dir, source } => {
-                write!(f, "directory not writable: {}: {}", dir.display(), source)
+            Error::DirNotWritable { dir, .. } => {
+                write!(f, "directory not writable: {}", dir.display())
             }
-            Error::IsDirectory(name) => {
-                write!(
-                    f,
-                    "cannot read queue file {name:?}: queue file is a directory"
-                )
-            }
+            Error::IsDirectory(path) => write!(
+                f,
+                "cannot read queue file {}: queue file is a directory",
+                path.display()
+            ),
             Error::InvalidItemSize { size, min, max } => {
                 write!(f, "invalid item size ({size}) min={min} max={max}")
             }
             Error::InvalidConfig(msg) => f.write_str(msg),
-            Error::Io { op, path, source } => write!(f, "{op} {}: {source}", path.display()),
-            Error::WriteFailed(err) => write!(f, "failed saving queue to file: {err}"),
+            Error::Io { op, path, .. } => write!(f, "{op} {}", path.display()),
+            Error::WriteFailed(_) => f.write_str("failed saving queue to file"),
             Error::Multiple(errs) => {
+                // The errors are not reachable through source, so each is
+                // shown with its chain of causes.
                 for (i, err) in errs.iter().enumerate() {
                     if i != 0 {
                         f.write_str("\n")?;
                     }
-                    write!(f, "{err}")?;
+                    write!(f, "{}", Report(err))?;
                 }
                 Ok(())
             }
             Error::Panicked => f.write_str("queue event loop panicked"),
+            Error::WriterExited => f.write_str("queue overflow writer thread exited"),
         }
     }
 }
@@ -132,6 +132,22 @@ impl std::error::Error for Error {
             Error::WriteFailed(err) => Some(&**err),
             _ => None,
         }
+    }
+}
+
+/// Displays an error followed by its chain of causes, each after ": ", for
+/// logging.
+pub(crate) struct Report<'a>(pub(crate) &'a (dyn std::error::Error + 'static));
+
+impl fmt::Display for Report<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)?;
+        let mut source = self.0.source();
+        while let Some(err) = source {
+            write!(f, ": {err}")?;
+            source = err.source();
+        }
+        Ok(())
     }
 }
 

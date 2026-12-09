@@ -277,7 +277,7 @@ fn drain(filter: &str) {
         let start = Instant::now();
         for _ in 0..ops {
             dst.clear();
-            q.drain(&mut dst, batch);
+            q.drain(&mut dst, batch).unwrap();
         }
         let elapsed = start.elapsed();
         q.close().unwrap();

@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::{Compress, Compression, Crc, FlushCompress, Status};
@@ -122,7 +122,10 @@ fn random_u32() -> u32 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut h = RandomState::new().build_hasher();
     h.write_u64(COUNTER.fetch_add(1, Ordering::Relaxed));
-    h.finish() as u32
+    // Any 32 bits of the hash are equally random.
+    #[allow(clippy::cast_possible_truncation)]
+    let n = h.finish() as u32;
+    n
 }
 
 /// Creates a new file with a unique name made of prefix followed by a random
@@ -274,7 +277,8 @@ impl GzipState {
                 .compress
                 .compress_vec(data, &mut self.out, flush)
                 .map_err(io::Error::other)?;
-            let consumed = (self.compress.total_in() - before) as usize;
+            let consumed = usize::try_from(self.compress.total_in() - before)
+                .expect("compressor consumed at most data.len() bytes");
             data = &data[consumed..];
             if finish {
                 if status == Status::StreamEnd {
@@ -309,10 +313,10 @@ impl FileWriter {
 
     /// Atomically writes items to the file at path, as a sequence of
     /// big-endian u32 length-prefixed records, compressed if gzip is true.
-    pub(crate) fn save<'a>(
+    pub(crate) fn save(
         &mut self,
         path: &Path,
-        items: impl IntoIterator<Item = &'a Vec<u8>>,
+        items: impl IntoIterator<Item = impl AsRef<[u8]>>,
         gzip: bool,
         sync: bool,
     ) -> Result<(), Error> {
@@ -322,10 +326,10 @@ impl FileWriter {
         file.commit(sync)
     }
 
-    fn write_items<'a>(
+    fn write_items(
         &mut self,
         file: &mut File,
-        items: impl IntoIterator<Item = &'a Vec<u8>>,
+        items: impl IntoIterator<Item = impl AsRef<[u8]>>,
         gzip: bool,
     ) -> io::Result<()> {
         self.buf.clear();
@@ -338,6 +342,7 @@ impl FileWriter {
         };
 
         for item in items {
+            let item = item.as_ref();
             let len = u32::try_from(item.len()).map_err(|_| {
                 io::Error::new(ErrorKind::InvalidInput, "item too large for queue file")
             })?;
@@ -391,38 +396,48 @@ fn flush_buf(buf: &mut Vec<u8>, file: &mut File, gz: Option<&mut GzipState>) -> 
 }
 
 /// Error from reading a queue file.
+#[derive(Debug)]
 pub(crate) enum ReadError {
     /// The file does not exist.
     NotFound,
     /// The file is a directory.
     IsDirectory,
-    /// The file could not be read or is corrupt.
-    Other(String),
+    /// The file could not be read or is corrupt. The items read before the
+    /// error, `loaded` bytes of them, were kept.
+    Failed {
+        /// Number of item bytes loaded before the error.
+        loaded: usize,
+        /// The cause of the failure.
+        source: io::Error,
+    },
+}
+
+impl ReadError {
+    fn failed(source: io::Error) -> Self {
+        ReadError::Failed { loaded: 0, source }
+    }
 }
 
 /// Reads the items in the queue file at path and appends them to dst. Returns
-/// the number of item bytes loaded, which includes items loaded before an
-/// error. An item size outside of min..=max means that the file is corrupt.
+/// the number of item bytes loaded. An item size outside of min..=max means
+/// that the file is corrupt.
 pub(crate) fn read_queue_file(
     path: &Path,
     min: usize,
     max: usize,
     dst: &mut VecDeque<Vec<u8>>,
-) -> (usize, Result<(), ReadError>) {
+) -> Result<usize, ReadError> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::NotFound => return (0, Err(ReadError::NotFound)),
-        Err(err) => return (0, Err(ReadError::Other(err.to_string()))),
+        Err(err) if err.kind() == ErrorKind::NotFound => return Err(ReadError::NotFound),
+        Err(err) => return Err(ReadError::failed(err)),
     };
-    let md = match file.metadata() {
-        Ok(md) => md,
-        Err(err) => return (0, Err(ReadError::Other(err.to_string()))),
-    };
+    let md = file.metadata().map_err(ReadError::failed)?;
     if md.is_dir() {
-        return (0, Err(ReadError::IsDirectory));
+        return Err(ReadError::IsDirectory);
     }
     if md.len() == 0 {
-        return (0, Ok(())); // empty file
+        return Ok(0); // empty file
     }
 
     let reader = BufReader::with_capacity(IO_BUFFER_SIZE, file);
@@ -438,17 +453,18 @@ fn read_items(
     min: usize,
     max: usize,
     dst: &mut VecDeque<Vec<u8>>,
-) -> (usize, Result<(), ReadError>) {
-    let mut bytes_loaded = 0;
+) -> Result<usize, ReadError> {
+    let mut loaded = 0;
+    let failed = |loaded, err: io::Error, what: &str| ReadError::Failed {
+        loaded,
+        source: io::Error::new(err.kind(), format!("{what}: {err}")),
+    };
     let mut szbuf = [0u8; 4];
     loop {
         match read_full(&mut r, &mut szbuf) {
             Ok(true) => {}
-            Ok(false) => break,
-            Err(err) => {
-                let msg = format!("failed to read item size: {err}");
-                return (bytes_loaded, Err(ReadError::Other(msg)));
-            }
+            Ok(false) => return Ok(loaded),
+            Err(err) => return Err(failed(loaded, err, "failed to read item size")),
         }
         let size = u32::from_be_bytes(szbuf) as usize;
 
@@ -456,19 +472,22 @@ fn read_items(
         // to skip to the next record, so return what was loaded and let the
         // caller rename the file.
         if size < min || size > max {
-            let msg = format!("read invalid item size: {size}");
-            return (bytes_loaded, Err(ReadError::Other(msg)));
+            return Err(ReadError::Failed {
+                loaded,
+                source: io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!("read invalid item size: {size}"),
+                ),
+            });
         }
 
         let mut item = vec![0; size];
         if let Err(err) = r.read_exact(&mut item) {
-            let msg = format!("failed to read item: {err}");
-            return (bytes_loaded, Err(ReadError::Other(msg)));
+            return Err(failed(loaded, err, "failed to read item"));
         }
         dst.push_back(item);
-        bytes_loaded += size;
+        loaded += size;
     }
-    (bytes_loaded, Ok(()))
 }
 
 /// Fills buf from r. Returns `Ok(false)` if r is at EOF before any bytes are
@@ -486,55 +505,6 @@ fn read_full(r: &mut impl Read, buf: &mut [u8]) -> io::Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// Lexically cleans path, as Go's filepath.Clean does: repeated separators
-/// and "." elements are removed, and each ".." element removes the element
-/// before it where there is one.
-pub(crate) fn clean_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    let mut normal = 0usize;
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir if normal > 0 => {
-                out.pop();
-                normal -= 1;
-            }
-            Component::ParentDir if out.has_root() => {}
-            Component::Normal(_) => {
-                out.push(comp);
-                normal += 1;
-            }
-            _ => out.push(comp),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        out.push(".");
-    }
-    out
-}
-
-/// Expands a leading `~` in path to the home directory. Only a bare `~`
-/// prefix is supported; a `~user` prefix returns an error.
-pub(crate) fn expand_home(path: &Path) -> Result<PathBuf, Error> {
-    let Some(s) = path.to_str() else {
-        return Ok(path.to_path_buf());
-    };
-    let Some(rest) = s.strip_prefix('~') else {
-        return Ok(path.to_path_buf());
-    };
-    if !rest.is_empty() && !rest.starts_with(['/', '\\']) {
-        return Err(Error::ExpandHome);
-    }
-    let home = std::env::home_dir().ok_or_else(|| {
-        Error::io(
-            "expand home",
-            path,
-            io::Error::new(ErrorKind::NotFound, "home directory not known"),
-        )
-    })?;
-    Ok(clean_path(&home.join(rest.trim_start_matches(['/', '\\']))))
 }
 
 /// Checks that dir is a directory that files can be written in, creating it
@@ -621,22 +591,6 @@ mod tests {
     }
 
     #[test]
-    fn clean() {
-        let cases = [
-            ("a/b/../c", "a/c"),
-            ("a//b/./c/", "a/b/c"),
-            ("/../a", "/a"),
-            ("../a", "../a"),
-            ("a/..", "."),
-            ("", "."),
-            ("/", "/"),
-        ];
-        for (input, want) in cases {
-            assert_eq!(clean_path(Path::new(input)), Path::new(want), "{input}");
-        }
-    }
-
-    #[test]
     fn remove_like_go() {
         let dir = tempfile::tempdir().unwrap();
         let sub = dir.path().join("sub");
@@ -661,8 +615,7 @@ mod tests {
         for _ in 0..2 {
             w.save(&path, items, gzip, false).unwrap();
             let mut dst = VecDeque::new();
-            let (n, res) = read_queue_file(&path, 0, usize::MAX, &mut dst);
-            assert!(res.is_ok());
+            let n = read_queue_file(&path, 0, usize::MAX, &mut dst).unwrap();
             assert_eq!(n, items.iter().map(Vec::len).sum::<usize>());
             assert!(dst.iter().eq(items.iter()));
         }
